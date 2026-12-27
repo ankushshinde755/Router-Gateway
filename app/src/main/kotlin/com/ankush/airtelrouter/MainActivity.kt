@@ -1,11 +1,13 @@
-package com.ankush.routerportal
+package com.ankush.airtelrouter
 
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
@@ -17,9 +19,11 @@ import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.http.SslError
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.text.InputType
@@ -46,9 +50,11 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -60,13 +66,15 @@ class MainActivity : Activity() {
         private const val KEY_ALIAS = "RouterPortalMasterKey_v1"
         private const val PREFS_SECURE = "router_portal_vault"
         private const val PREFS_LEGACY = "airtel_router_prefs"
-        private const val ACCENT_HEX = "#2563EB"
+        private const val PREFS_OLD_VAULT = "airtel_router_vault"
     }
 
     private lateinit var webView: WebView
     private lateinit var topBar: LinearLayout
     private lateinit var bottomDock: LinearLayout
     private lateinit var lockOverlay: LinearLayout
+    private lateinit var lockStatusText: TextView
+    private lateinit var unlockActionBtn: Button
     private lateinit var urlText: TextView
     private lateinit var statusBadge: TextView
     private lateinit var desktopBtn: Button
@@ -78,22 +86,25 @@ class MainActivity : Activity() {
     private var gatewayIp = "192.168.1.1"
     private var currentUrl = "http://192.168.1.1"
     private var isDesktopMode = true
-    private var isChromeVisible = true
-    private var isAutoLockEnabled = true
+    private var isHudVisible = true
+    private var autoLockOnMinimize = true
     private var isUnlocked = false
     private var isAuthInProgress = false
-    private var activeQuickTab = "Home"
+    private var isFirstUnlockDone = false
+    private var hadSelfSignedSslError = false
+    private val tabButtons = mutableListOf<Button>()
 
-    private val quickTabs = listOf(
-        "Home" to "",
-        "Status" to "status",
-        "Wi-Fi" to "wlan",
-        "Devices" to "dhcp",
-        "Network" to "wan",
-        "Security" to "firewall",
-        "Reboot" to "reboot"
+    private data class RouterTab(val label: String, val keywords: List<String>)
+
+    private val routerTabs = listOf(
+        RouterTab("Home", listOf("home", "overview", "dashboard", "summary")),
+        RouterTab("Status", listOf("status", "system", "device info", "wan", "pon")),
+        RouterTab("Wi-Fi", listOf("wlan", "wifi", "wi-fi", "wireless", "ssid")),
+        RouterTab("Devices", listOf("dhcp", "client", "connected", "lan", "host", "associated")),
+        RouterTab("Network", listOf("network", "internet", "broadband", "route", "nat")),
+        RouterTab("Security", listOf("security", "firewall", "mac filter", "access control")),
+        RouterTab("Reboot", listOf("reboot", "restart", "manage", "admin", "maintenance"))
     )
-    private val tabButtons = mutableMapOf<String, Button>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -105,7 +116,7 @@ class MainActivity : Activity() {
 
         vault = SecureVault(this)
         vault.migrateLegacyIfNeeded(this)
-        isAutoLockEnabled = vault.get("auto_lock") != "false"
+        autoLockOnMinimize = vault.get("auto_lock") != "false"
 
         val wifiLocked = bindProcessToWifi(this)
         val savedIp = vault.get("gateway_ip")
@@ -119,7 +130,7 @@ class MainActivity : Activity() {
         currentUrl = "http://$gatewayIp"
 
         val rootFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0D11"))
+            setBackgroundColor(Color.parseColor("#0B0E14"))
         }
 
         rootFrame.setOnApplyWindowInsetsListener { v, insets ->
@@ -148,31 +159,31 @@ class MainActivity : Activity() {
             )
         }
 
-        // ==================== TOP COMPACT HEADER ====================
+        // Compact Top Bar
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#141820"))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setBackgroundColor(Color.parseColor("#131722"))
+            setPadding(dp(12), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
 
-        val brandDot = View(this).apply {
-            background = makeRoundRect(Color.parseColor(ACCENT_HEX), dp(6).toFloat())
-            val lp = LinearLayout.LayoutParams(dp(10), dp(28))
-            lp.rightMargin = dp(10)
+        val accentStrip = View(this).apply {
+            background = makeRoundRect(Color.parseColor("#2563EB"), dp(2).toFloat())
+            val lp = LinearLayout.LayoutParams(dp(4), dp(28))
+            lp.rightMargin = dp(8)
             layoutParams = lp
         }
 
-        val titleCol = LinearLayout(this).apply {
+        val infoCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val titleLine = LinearLayout(this).apply {
+        val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
@@ -191,51 +202,59 @@ class MainActivity : Activity() {
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(6), dp(2), dp(6), dp(2))
             background = makeRoundRect(
-                if (wifiLocked) Color.parseColor("#133323") else Color.parseColor("#381616"),
+                if (wifiLocked) Color.parseColor("#133324") else Color.parseColor("#38161A"),
                 dp(4).toFloat()
             )
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            lp.leftMargin = dp(8)
+            lp.leftMargin = dp(6)
             layoutParams = lp
         }
 
-        titleLine.addView(titleText)
-        titleLine.addView(statusBadge)
+        titleRow.addView(titleText)
+        titleRow.addView(statusBadge)
 
         urlText = TextView(this).apply {
             text = currentUrl
-            setTextColor(Color.parseColor("#9AA4B2"))
+            setTextColor(Color.parseColor("#9AA4B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
 
-        titleCol.addView(titleLine)
-        titleCol.addView(urlText)
+        infoCol.addView(titleRow)
+        infoCol.addView(urlText)
 
-        val autoFillBtn = makeCompactButton("Auto-Fill", ACCENT_HEX, "#FFFFFF", dp(6)) {
-            triggerAutoFill()
+        val autoFillBtn = makeCompactBtn("Auto-Fill", "#2563EB", "#FFFFFF", dp(6)) {
+            if (!isUnlocked) {
+                promptUnlock()
+                return@makeCompactBtn
+            }
+            handleSafeAutoFill()
         }
 
-        val vaultBtn = makeCompactButton("Vault", "#232936", "#FFFFFF", dp(6)) {
-            if (!isUnlocked) promptUnlock() else showCredentialsDialog()
+        val vaultBtn = makeCompactBtn("Vault", "#1E2433", "#E2E8F0", dp(6)) {
+            if (!isUnlocked) {
+                promptUnlock()
+            } else {
+                showCredentialsDialog()
+            }
         }
 
-        val hideUiBtn = makeCompactButton("Hide", "#232936", "#38BDF8", 0) {
-            setChromeVisible(false)
+        val hideHudBtn = makeCompactBtn("Hide", "#1E2433", "#38BDF8", 0) {
+            setHudVisible(false)
         }
 
-        topBar.addView(brandDot)
-        topBar.addView(titleCol)
+        topBar.addView(accentStrip)
+        topBar.addView(infoCol)
         topBar.addView(autoFillBtn)
         topBar.addView(vaultBtn)
-        topBar.addView(hideUiBtn)
+        topBar.addView(hideHudBtn)
 
-        // ==================== PROGRESS BAR ====================
+        // Progress Bar
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
@@ -245,142 +264,11 @@ class MainActivity : Activity() {
             )
         }
 
-        // ==================== WEBVIEW ====================
+        // WebView
         webView = setupWebView()
 
-        // ==================== TWO-TIER BOTTOM DOCK ====================
-        bottomDock = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#141820"))
-            setPadding(dp(10), dp(6), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        // Tier 1: Scrollable Router Section Pills
-        val tabScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val tabRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        for ((label, keyword) in quickTabs) {
-            val pill = Button(this).apply {
-                text = label
-                isAllCaps = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setTypeface(null, Typeface.BOLD)
-                setPadding(dp(12), dp(4), dp(12), dp(4))
-                minHeight = 0
-                minimumHeight = 0
-                minWidth = 0
-                minimumWidth = 0
-                val lp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(28)
-                )
-                lp.rightMargin = dp(6)
-                layoutParams = lp
-                setOnClickListener {
-                    selectQuickTab(label, keyword)
-                }
-            }
-            tabButtons[label] = pill
-            tabRow.addView(pill)
-        }
-        updateQuickTabStyles()
-        tabScroll.addView(tabRow)
-
-        // Tier 2: Utility Bar (Back, Desktop: ON/OFF, Lock: ON/OFF, Top, Reload)
-        val utilRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            val lp = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            lp.topMargin = dp(6)
-            layoutParams = lp
-        }
-
-        val backBtn = makeGridButton("Back", "#232936", "#E2E8F0", 0.85f, dp(5)) {
-            if (webView.canGoBack()) {
-                webView.goBack()
-            } else {
-                Toast.makeText(this, "At first page", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        desktopBtn = makeGridButton(
-            if (isDesktopMode) "Desktop: ON" else "Mobile: ON",
-            "#232936",
-            "#38BDF8",
-            1.2f,
-            dp(5)
-        ) {
-            isDesktopMode = !isDesktopMode
-            desktopBtn.text = if (isDesktopMode) "Desktop: ON" else "Mobile: ON"
-            desktopBtn.setTextColor(
-                if (isDesktopMode) Color.parseColor("#38BDF8") else Color.parseColor("#E2E8F0")
-            )
-            applyViewportMode(webView, isDesktopMode)
-            webView.reload()
-        }
-
-        lockToggleBtn = makeGridButton(
-            if (isAutoLockEnabled) "Lock: ON" else "Lock: OFF",
-            "#232936",
-            if (isAutoLockEnabled) "#00E676" else "#FFB74D",
-            1.05f,
-            dp(5)
-        ) {
-            isAutoLockEnabled = !isAutoLockEnabled
-            vault.put("auto_lock", isAutoLockEnabled.toString())
-            lockToggleBtn.text = if (isAutoLockEnabled) "Lock: ON" else "Lock: OFF"
-            lockToggleBtn.setTextColor(
-                if (isAutoLockEnabled) Color.parseColor("#00E676") else Color.parseColor("#FFB74D")
-            )
-            Toast.makeText(
-                this,
-                if (isAutoLockEnabled) "Auto-lock on minimize: ON" else "Auto-lock on minimize: OFF",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-
-        val topBtn = makeGridButton("Top", "#232936", "#E2E8F0", 0.75f, dp(5)) {
-            webView.evaluateJavascript("window.scrollTo({top: 0, behavior: 'smooth'});", null)
-        }
-
-        val reloadBtn = makeGridButton("Reload", "#232936", "#E2E8F0", 0.9f, 0) {
-            val locked = bindProcessToWifi(this)
-            statusBadge.text = if (locked) "WI-FI LOCKED" else "OFFLINE"
-            statusBadge.setTextColor(
-                if (locked) Color.parseColor("#00E676") else Color.parseColor("#FF5252")
-            )
-            statusBadge.background = makeRoundRect(
-                if (locked) Color.parseColor("#133323") else Color.parseColor("#381616"),
-                dp(4).toFloat()
-            )
-            applyViewportMode(webView, isDesktopMode)
-            webView.reload()
-        }
-
-        utilRow.addView(backBtn)
-        utilRow.addView(desktopBtn)
-        utilRow.addView(lockToggleBtn)
-        utilRow.addView(topBtn)
-        utilRow.addView(reloadBtn)
-
-        bottomDock.addView(tabScroll)
-        bottomDock.addView(utilRow)
+        // Two-Tier Bottom Navigation Dock
+        bottomDock = buildBottomDock()
 
         mainColumn.addView(topBar)
         mainColumn.addView(progressBar)
@@ -388,23 +276,23 @@ class MainActivity : Activity() {
         mainColumn.addView(bottomDock)
         rootFrame.addView(mainColumn)
 
-        // Floating restore button when in Full Screen mode
+        // Floating Restore HUD Button
         expandFab = Button(this).apply {
             text = "UI"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
-            background = makeRoundRect(Color.parseColor(ACCENT_HEX), dp(22).toFloat())
+            background = makeRoundRect(Color.parseColor("#2563EB"), dp(22).toFloat())
             visibility = View.GONE
             val lp = FrameLayout.LayoutParams(dp(44), dp(44))
             lp.gravity = Gravity.BOTTOM or Gravity.END
             lp.setMargins(0, 0, dp(16), dp(16))
             layoutParams = lp
-            setOnClickListener { setChromeVisible(true) }
+            setOnClickListener { setHudVisible(true) }
         }
         rootFrame.addView(expandFab)
 
-        // Biometric Lock Overlay
+        // Fail-Closed Biometric / Face / PIN / Pattern Lock Overlay
         lockOverlay = buildLockOverlay()
         rootFrame.addView(lockOverlay)
 
@@ -413,67 +301,58 @@ class MainActivity : Activity() {
         promptUnlock()
     }
 
-    private fun selectQuickTab(label: String, keyword: String) {
-        activeQuickTab = label
-        updateQuickTabStyles()
+    private fun handleSafeAutoFill() {
+        val activeUrl = webView.url ?: ""
+        val parsed = Uri.parse(activeUrl)
+        val loadedHost = parsed.host ?: ""
+        val scheme = parsed.scheme?.lowercase() ?: ""
 
-        if (keyword.isEmpty()) {
-            webView.loadUrl("http://$gatewayIp")
-            return
-        }
-
-        val kwB64 = Base64.encodeToString(keyword.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
-        val jsFindAndClick = """
-            (function() {
-                var kw = window.atob('$kwB64').toLowerCase();
-                var links = document.querySelectorAll('a, button, li, span, div[onclick]');
-                for (var i = 0; i < links.length; i++) {
-                    var el = links[i];
-                    var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                    var href = (el.getAttribute('href') || '').toLowerCase();
-                    if ((txt.length > 0 && txt.length < 28 && txt.indexOf(kw) !== -1) ||
-                        (href.indexOf(kw) !== -1)) {
-                        el.click();
-                        return 'CLICKED';
-                    }
-                }
-                return 'NOT_FOUND';
-            })();
-        """.trimIndent()
-
-        webView.evaluateJavascript(jsFindAndClick) { result ->
-            if (result != null && result.contains("NOT_FOUND")) {
-                Toast.makeText(
-                    this,
-                    "Log in or open router menu to jump to $label",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-    }
-
-    private fun updateQuickTabStyles() {
-        for ((label, btn) in tabButtons) {
-            val isActive = label == activeQuickTab
-            btn.setTextColor(if (isActive) Color.WHITE else Color.parseColor("#9AA4B2"))
-            btn.background = makeRoundRect(
-                if (isActive) Color.parseColor(ACCENT_HEX) else Color.parseColor("#232936"),
-                dp(14).toFloat()
-            )
-        }
-    }
-
-    private fun triggerAutoFill() {
-        if (!isUnlocked) {
-            promptUnlock()
-            return
-        }
-        val loadedHost = Uri.parse(webView.url ?: "").host ?: ""
         if (loadedHost != gatewayIp || !isPrivateLanIp(loadedHost)) {
             Toast.makeText(this, "Blocked: Not on router IP ($gatewayIp)", Toast.LENGTH_SHORT).show()
             return
         }
 
+        val currentFingerprint = getRouterNetworkFingerprint()
+        val pinnedFingerprint = vault.get("pinned_router_fp_$gatewayIp")
+        val isUnencryptedOrSelfSigned = (scheme == "http" || hadSelfSignedSslError)
+
+        // Trust-On-First-Use (TOFU) Router Identity & HTTP/Self-Signed Confirmation
+        if (pinnedFingerprint != null && currentFingerprint != null && pinnedFingerprint == currentFingerprint) {
+            executeAutoFillJs()
+            return
+        }
+
+        val protoLabel = if (scheme == "http") "unencrypted HTTP" else "a self-signed TLS certificate"
+        val sep = Character.toString(10.toChar()) + Character.toString(10.toChar())
+        val warningLines = mutableListOf<String>()
+        if (isUnencryptedOrSelfSigned) {
+            warningLines.add("Connection to $gatewayIp is using $protoLabel.")
+        }
+        if (pinnedFingerprint != null && currentFingerprint != null && pinnedFingerprint != currentFingerprint) {
+            warningLines.add("WARNING: The Wi-Fi router identity (BSSID/gateway signature) has changed since you last trusted $gatewayIp!")
+        } else {
+            warningLines.add("Confirm this is your trusted router before injecting saved credentials.")
+        }
+        warningLines.add("Tap 'Trust & Fill' to send credentials now and remember this router.")
+        val warningMsg = warningLines.joinToString(sep)
+
+        AlertDialog.Builder(this)
+            .setTitle("Verify Router Before Auto-Fill")
+            .setMessage(warningMsg)
+            .setPositiveButton("Trust & Fill") { _, _ ->
+                if (currentFingerprint != null) {
+                    vault.put("pinned_router_fp_$gatewayIp", currentFingerprint)
+                }
+                executeAutoFillJs()
+            }
+            .setNeutralButton("Fill Once") { _, _ ->
+                executeAutoFillJs()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun executeAutoFillJs() {
         val userB64 = Base64.encodeToString(
             (vault.get("user") ?: "admin").toByteArray(StandardCharsets.UTF_8),
             Base64.NO_WRAP
@@ -516,11 +395,227 @@ class MainActivity : Activity() {
         Toast.makeText(this, "Filled saved credentials", Toast.LENGTH_SHORT).show()
     }
 
+    private fun getRouterNetworkFingerprint(): String? {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            @Suppress("DEPRECATION")
+            val wifiNet = cm.allNetworks.firstOrNull { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            } ?: return null
+
+            val lp = cm.getLinkProperties(wifiNet)
+            val dnsList = lp?.dnsServers?.mapNotNull { it.hostAddress }?.sorted()?.joinToString(",") ?: ""
+            val routes = lp?.routes?.mapNotNull { it.gateway?.hostAddress }?.sorted()?.joinToString(",") ?: ""
+
+            @Suppress("DEPRECATION")
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            val bssid = wm?.connectionInfo?.bssid ?: ""
+
+            val raw = "gw=$gatewayIp|bssid=$bssid|routes=$routes|dns=$dnsList"
+            val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(StandardCharsets.UTF_8))
+            Base64.encodeToString(digest, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildBottomDock(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#131722"))
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+
+            // Tier 1: Scrollable Router Section Pills
+            val scroll = HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val pillRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            tabButtons.clear()
+            routerTabs.forEachIndexed { index, tab ->
+                val btn = Button(this@MainActivity).apply {
+                    text = tab.label
+                    isAllCaps = false
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(12), dp(4), dp(12), dp(4))
+                    minHeight = 0
+                    minimumHeight = 0
+                    minWidth = 0
+                    minimumWidth = 0
+                    val lp = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(30)
+                    )
+                    if (index < routerTabs.size - 1) lp.rightMargin = dp(6)
+                    layoutParams = lp
+                    setOnClickListener {
+                        highlightActiveTab(index)
+                        navigateToRouterSection(tab)
+                    }
+                }
+                tabButtons.add(btn)
+                pillRow.addView(btn)
+            }
+            highlightActiveTab(0)
+
+            scroll.addView(pillRow)
+            addView(scroll)
+
+            // Tier 2: Utility Action Row
+            val utilRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                lp.topMargin = dp(6)
+                layoutParams = lp
+            }
+
+            val backBtn = makeUtilBtn("Back", 0.85f, dp(5)) {
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    Toast.makeText(this@MainActivity, "At start page", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            desktopBtn = makeUtilBtn("Desktop: ON", 1.15f, dp(5)) {
+                isDesktopMode = !isDesktopMode
+                desktopBtn.text = if (isDesktopMode) "Desktop: ON" else "Mobile: ON"
+                applyViewportMode(webView, isDesktopMode)
+                webView.reload()
+            }
+
+            lockToggleBtn = makeUtilBtn(
+                if (autoLockOnMinimize) "Lock: ON" else "Lock: OFF",
+                1.0f,
+                dp(5)
+            ) {
+                autoLockOnMinimize = !autoLockOnMinimize
+                vault.put("auto_lock", autoLockOnMinimize.toString())
+                lockToggleBtn.text = if (autoLockOnMinimize) "Lock: ON" else "Lock: OFF"
+                Toast.makeText(
+                    this@MainActivity,
+                    if (autoLockOnMinimize) "Auto-lock on minimize enabled" else "Auto-lock on minimize disabled",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            val topBtn = makeUtilBtn("Top", 0.75f, dp(5)) {
+                webView.evaluateJavascript("window.scrollTo({top: 0, behavior: 'smooth'});", null)
+            }
+
+            val reloadBtn = makeUtilBtn("Reload", 0.85f, 0) {
+                val locked = bindProcessToWifi(this@MainActivity)
+                statusBadge.text = if (locked) "WI-FI LOCKED" else "OFFLINE"
+                statusBadge.setTextColor(if (locked) Color.parseColor("#00E676") else Color.parseColor("#FF5252"))
+                statusBadge.background = makeRoundRect(
+                    if (locked) Color.parseColor("#133324") else Color.parseColor("#38161A"),
+                    dp(4).toFloat()
+                )
+                applyViewportMode(webView, isDesktopMode)
+                webView.reload()
+            }
+
+            utilRow.addView(backBtn)
+            utilRow.addView(desktopBtn)
+            utilRow.addView(lockToggleBtn)
+            utilRow.addView(topBtn)
+            utilRow.addView(reloadBtn)
+            addView(utilRow)
+        }
+    }
+
+    private fun highlightActiveTab(activeIndex: Int) {
+        tabButtons.forEachIndexed { idx, btn ->
+            if (idx == activeIndex) {
+                btn.background = makeRoundRect(Color.parseColor("#2563EB"), dp(15).toFloat())
+                btn.setTextColor(Color.WHITE)
+            } else {
+                btn.background = makeRoundRect(Color.parseColor("#1E2433"), dp(15).toFloat())
+                btn.setTextColor(Color.parseColor("#CBD5E1"))
+            }
+        }
+    }
+
+    private fun navigateToRouterSection(tab: RouterTab) {
+        if (tab.label == "Home") {
+            webView.loadUrl("http://$gatewayIp")
+            return
+        }
+        val kwJson = tab.keywords.joinToString(",") { "'$it'" }
+        val js = """
+            (function() {
+                var kws = [$kwJson];
+                function matches(txt) {
+                    if (!txt) return false;
+                    var lower = txt.toLowerCase().trim();
+                    for (var i = 0; i < kws.length; i++) {
+                        if (lower.indexOf(kws[i]) !== -1) return true;
+                    }
+                    return false;
+                }
+                function searchDoc(doc) {
+                    var links = doc.querySelectorAll('a, button, li, span, td, div[onclick]');
+                    for (var i = 0; i < links.length; i++) {
+                        var el = links[i];
+                        var t = el.innerText || el.textContent || el.getAttribute('href') || '';
+                        if (t.length < 40 && matches(t)) {
+                            el.click();
+                            return true;
+                        }
+                    }
+                    var frames = doc.querySelectorAll('iframe, frame');
+                    for (var f = 0; f < frames.length; f++) {
+                        try {
+                            if (frames[f].contentDocument && searchDoc(frames[f].contentDocument)) {
+                                return true;
+                            }
+                        } catch (e) {}
+                    }
+                    return false;
+                }
+                return searchDoc(document);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js) { res ->
+            if (res == "false") {
+                Toast.makeText(
+                    this,
+                    "Log in first or open '${tab.label}' from router menu",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun setHudVisible(visible: Boolean) {
+        isHudVisible = visible
+        val vis = if (visible) View.VISIBLE else View.GONE
+        topBar.visibility = vis
+        bottomDock.visibility = vis
+        expandFab.visibility = if (visible) View.GONE else View.VISIBLE
+    }
+
     private fun buildLockOverlay(): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#0B0D11"))
+            setBackgroundColor(Color.parseColor("#0B0E14"))
             setPadding(dp(24), dp(24), dp(24), dp(24))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -535,9 +630,9 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER
             }
 
-            val sub = TextView(this@MainActivity).apply {
-                text = "Authenticate to access router admin & encrypted vault"
-                setTextColor(Color.LTGRAY)
+            lockStatusText = TextView(this@MainActivity).apply {
+                text = "Verify with Fingerprint, Face Unlock, PIN, Pattern, or Password"
+                setTextColor(Color.parseColor("#9AA4B8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 gravity = Gravity.CENTER
                 val lp = LinearLayout.LayoutParams(
@@ -549,14 +644,19 @@ class MainActivity : Activity() {
                 layoutParams = lp
             }
 
-            val unlockBtn = makeCompactButton("Unlock Portal", ACCENT_HEX, "#FFFFFF", 0) {
+            unlockActionBtn = makeCompactBtn("Unlock Portal", "#2563EB", "#FFFFFF", 0) {
                 promptUnlock()
             }
 
             addView(title)
-            addView(sub)
-            addView(unlockBtn)
+            addView(lockStatusText)
+            addView(unlockActionBtn)
         }
+    }
+
+    private fun isDeviceCredentialSecure(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isDeviceSecure == true
     }
 
     private fun promptUnlock() {
@@ -566,27 +666,45 @@ class MainActivity : Activity() {
         }
         if (isAuthInProgress) return
 
-        val bm = getSystemService(Context.BIOMETRIC_SERVICE) as? BiometricManager
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-
-        val canAuth = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            bm?.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            bm?.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
+        // Fail-Closed Security Policy: Never bypass lock screen if device security is disabled
+        if (!isDeviceCredentialSecure()) {
+            lockStatusText.text =
+                "Security Lock Required: Set a device PIN, Pattern, Password, Fingerprint, or Face Unlock in Android Settings to access the encrypted vault."
+            unlockActionBtn.text = "Open Security Settings"
+            unlockActionBtn.setOnClickListener {
+                try {
+                    startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                } catch (_: Exception) {
+                    Toast.makeText(this, "Enable a screen lock in device Settings", Toast.LENGTH_LONG).show()
+                }
+            }
+            return
         }
 
-        if (!canAuth) {
-            isUnlocked = true
-            onUnlocked()
+        lockStatusText.text = "Verify with Fingerprint, Face Unlock, PIN, Pattern, or Password"
+        unlockActionBtn.text = "Unlock Portal"
+        unlockActionBtn.setOnClickListener { promptUnlock() }
+
+        val bm = getSystemService(Context.BIOMETRIC_SERVICE) as? BiometricManager
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+        val canBiometric = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            bm?.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
+        } else {
+            true
+        }
+
+        if (!canBiometric) {
+            lockStatusText.text = "Biometric/Credential authentication unavailable on this device."
             return
         }
 
         isAuthInProgress = true
         val builder = BiometricPrompt.Builder(this)
             .setTitle("Unlock Router Portal")
-            .setSubtitle("Verify identity to access router admin")
+            .setSubtitle("Use Fingerprint, Face Unlock, PIN, Pattern, or Password")
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.setAllowedAuthenticators(authenticators)
@@ -603,6 +721,7 @@ class MainActivity : Activity() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
                     isAuthInProgress = false
                     isUnlocked = true
+                    isFirstUnlockDone = true
                     onUnlocked()
                 }
 
@@ -611,6 +730,7 @@ class MainActivity : Activity() {
                 }
 
                 override fun onAuthenticationFailed() {
+                    // Prompt stays active for retry
                 }
             }
         )
@@ -626,9 +746,16 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!isUnlocked && !isAuthInProgress) {
+            promptUnlock()
+        }
+    }
+
     override fun onStop() {
         super.onStop()
-        if (isAutoLockEnabled) {
+        if (autoLockOnMinimize || !isFirstUnlockDone) {
             isUnlocked = false
             lockOverlay.visibility = View.VISIBLE
             if (::webView.isInitialized) {
@@ -638,13 +765,6 @@ class MainActivity : Activity() {
                 webView.pauseTimers()
             }
         }
-    }
-
-    private fun setChromeVisible(visible: Boolean) {
-        isChromeVisible = visible
-        topBar.visibility = if (visible) View.VISIBLE else View.GONE
-        bottomDock.visibility = if (visible) View.VISIBLE else View.GONE
-        expandFab.visibility = if (visible) View.GONE else View.VISIBLE
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -706,6 +826,11 @@ class MainActivity : Activity() {
                     return true
                 }
 
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    hadSelfSignedSslError = false
+                    super.onPageStarted(view, url, favicon)
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     applyViewportMode(view, isDesktopMode)
                     if (url != null) {
@@ -722,6 +847,7 @@ class MainActivity : Activity() {
                 ) {
                     val failingHost = Uri.parse(error?.url ?: "").host ?: ""
                     if (failingHost == gatewayIp && isPrivateLanIp(failingHost)) {
+                        hadSelfSignedSslError = true
                         handler?.proceed()
                     } else {
                         handler?.cancel()
@@ -833,13 +959,9 @@ class MainActivity : Activity() {
                 }
                 Toast.makeText(this, "Encrypted & Saved!", Toast.LENGTH_SHORT).show()
             }
-            .setNeutralButton("Copy Pass") { _, _ ->
-                val p = passInput.text.toString()
-                if (p.isNotEmpty()) {
-                    val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cb.setPrimaryClip(ClipData.newPlainText("Router Password", p))
-                    Toast.makeText(this, "Password copied", Toast.LENGTH_SHORT).show()
-                }
+            .setNeutralButton("Reset Trust") { _, _ ->
+                vault.remove("pinned_router_fp_$gatewayIp")
+                Toast.makeText(this, "Router trust pin cleared", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -931,7 +1053,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun makeCompactButton(
+    private fun makeCompactBtn(
         label: String,
         bgHex: String,
         textHex: String,
@@ -945,7 +1067,7 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTypeface(null, Typeface.BOLD)
             background = makeRoundRect(Color.parseColor(bgHex), dp(6).toFloat())
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             minHeight = 0
             minimumHeight = 0
             minWidth = 0
@@ -960,10 +1082,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun makeGridButton(
+    private fun makeUtilBtn(
         label: String,
-        bgHex: String,
-        textHex: String,
         weight: Float,
         rightMarginPx: Int,
         onClick: () -> Unit
@@ -973,10 +1093,10 @@ class MainActivity : Activity() {
             isAllCaps = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setTextColor(Color.parseColor(textHex))
+            setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTypeface(null, Typeface.BOLD)
-            background = makeRoundRect(Color.parseColor(bgHex), dp(6).toFloat())
+            background = makeRoundRect(Color.parseColor("#1E2433"), dp(6).toFloat())
             setPadding(dp(4), dp(4), dp(4), dp(4))
             minHeight = 0
             minimumHeight = 0
@@ -1055,12 +1175,20 @@ class MainActivity : Activity() {
             }
         }
 
+        fun remove(key: String) {
+            prefs.edit().remove(key).apply()
+        }
+
         fun migrateLegacyIfNeeded(context: Context) {
             val legacy = context.getSharedPreferences(PREFS_LEGACY, Context.MODE_PRIVATE)
             if (legacy.contains("user") || legacy.contains("pass")) {
                 legacy.getString("user", null)?.let { put("user", it) }
                 legacy.getString("pass", null)?.let { put("pass", it) }
                 legacy.edit().clear().apply()
+            }
+            val oldVault = context.getSharedPreferences(PREFS_OLD_VAULT, Context.MODE_PRIVATE)
+            if (oldVault.all.isNotEmpty()) {
+                oldVault.edit().clear().apply()
             }
         }
     }
