@@ -24,3 +24,32 @@ Thumbs.db
 *~
 *.swp
 *.bak
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.token
+*.secret
+*.credentials
+credentials.json
+secrets.json
+service-account*.json
+firebase-adminsdk*.json
+
+# Private signing keys and certificates
+*.pem
+*.p12
+*.pfx
+*.p8
+*.key
+
+# Additional IDE, build, and diagnostic files
+.vscode/
+*.iml
+.externalNativeBuild/
+.kotlin/
+out/
+*.log
+*.hprof
+*.jfr
